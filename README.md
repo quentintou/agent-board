@@ -80,17 +80,46 @@ node dist/index.js --port 8080 --data ./my-data
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--port` | `3456` | HTTP server port |
-| `--data` | `./data` | Directory for JSON data files |
+| `--data` | `./data` | Data directory for file/SQLite backends |
 
 ### Environment Variables
 
 | Variable | Description |
 |----------|-------------|
+| `AGENTBOARD_STORE` | Persistence backend: `file` (default), `sqlite`, or `postgres` |
+| `AGENTBOARD_DATA_DIR` | Data directory for the file/SQLite backends (default: `./data`) |
+| `DB_PATH` | Full path to the SQLite database file (default: `$AGENTBOARD_DATA_DIR/agentboard.db`) |
+| `DATABASE_URL` | PostgreSQL connection string (required when `AGENTBOARD_STORE=postgres`) |
 | `AGENTBOARD_API_KEYS` | Comma-separated `key:agentId` pairs for API authentication. Example: `sk-abc123:agent1,sk-def456:agent2` |
 | `OPENCLAW_HOOK_URL` | OpenClaw webhook URL for agent notifications (default: `http://localhost:18789/hooks/agent`) |
 | `OPENCLAW_HOOK_TOKEN` | Bearer token for OpenClaw webhook calls. Notifications disabled if not set. |
+| `OPENCLAW_AGENT_SESSION_MAP` | Optional JSON map from board assignee IDs to OpenClaw session keys, e.g. `{"main":"agent:main:main"}`. If unset, assignee IDs pass through unchanged. |
 | `AGENTBOARD_WEBHOOK_SECRET` | Secret for HMAC-SHA256 webhook signing. When set, all outbound webhooks include `X-AgentBoard-Signature` headers. |
+| `AGENTBOARD_LEASE_DURATION_MS` | Claim/lease duration for `todo` tasks in milliseconds (default: `900000` = 15 minutes) |
 | `TEMPLATES_DIR` | Custom templates directory (default: `./templates`) |
+
+## Persistence
+
+Agent Board supports three storage backends, selected with `AGENTBOARD_STORE`:
+
+```bash
+# File (default) — JSON files
+npm start
+
+# SQLite
+AGENTBOARD_STORE=sqlite npm start
+
+# PostgreSQL
+AGENTBOARD_STORE=postgres DATABASE_URL=postgresql://user:password@host:5432/agentboard npm start
+```
+
+| Backend | Driver | Notes |
+|---------|--------|-------|
+| `file` | None | JSON files in `AGENTBOARD_DATA_DIR` with atomic writes and backups |
+| `sqlite` | `better-sqlite3` | Single local file, WAL mode, schema auto-created |
+| `postgres` | `pg` | Connection pooling, transactions, schema auto-created |
+
+The `--data` CLI flag sets the data directory for file/SQLite backends. `DB_PATH` overrides the SQLite file path. `DATABASE_URL` is required when using PostgreSQL.
 
 ## Real-Time Agent Communication
 
@@ -179,14 +208,28 @@ If tasks found, pick the highest priority one and start working.
 
 ### OpenClaw Configuration
 
-Set the webhook token in your Agent Board service to match your OpenClaw hooks token:
+Set the webhook token in your Agent Board service to match your OpenClaw hooks token. In Kubernetes, use the OpenClaw service DNS name instead of `localhost`:
 
 ```bash
-OPENCLAW_HOOK_URL=http://localhost:18789/hooks/agent
+OPENCLAW_HOOK_URL=http://oc-vr.openclaw.svc.cluster.local:18789/hooks/agent
 OPENCLAW_HOOK_TOKEN=your-openclaw-hooks-token
 ```
 
-Agent Board maps agent IDs to OpenClaw session keys (configurable in `routes.ts`).
+If your board assignee IDs match OpenClaw agent IDs exactly, no mapping is needed. Otherwise, set `OPENCLAW_AGENT_SESSION_MAP` to a JSON object:
+
+```bash
+OPENCLAW_AGENT_SESSION_MAP='{"main":"agent:main:main","vr":"agent:vr:main"}'
+```
+
+OpenClaw must opt-in to the hooks endpoint. Add the `hooks` block to OpenClaw’s config with the same token:
+
+```yaml
+hooks:
+  enabled: true
+  secret: your-openclaw-hooks-token
+```
+
+See the [OpenClaw webhook docs](https://docs.openclaw.ai/webhook) for details.
 
 ## Dashboard
 
@@ -221,6 +264,11 @@ If `AGENTBOARD_API_KEYS` is set, all requests require an `X-API-Key` header:
 ```bash
 curl -H "X-API-Key: sk-abc123" http://localhost:3456/api/projects
 ```
+
+Keys are configured as `key:agentId` pairs. For authenticated mutations, the
+mapped `agentId` is the actor: caller-supplied `agentId`, `author`, and
+`createdBy` values cannot impersonate another agent. This identity is used for
+task leases, comments, and audit records.
 
 If no keys are configured, all requests are allowed (backward compatible).
 
@@ -330,14 +378,41 @@ GET /api/client/:projectId                 # Read-only sanitized project data
 
 ## MCP Server
 
-Agent Board includes a full [Model Context Protocol](https://modelcontextprotocol.io/) server for AI agent integration. Agents can manage tasks through natural MCP tool calls — no HTTP client needed.
+Agent Board includes a full [Model Context Protocol](https://modelcontextprotocol.io/) server for AI agent integration. By default it now runs as a **stateless Streamable HTTP** server, with an optional `--stdio` fallback for local process-based clients such as Claude Desktop.
 
 ```bash
-npm run mcp                                # default data dir
-node dist/mcp-server.js --data ./data      # custom data dir
+npm run mcp                                     # stateless HTTP, default port 3457
+node dist/mcp-server.js --data ./data           # stateless HTTP with custom data dir
+node dist/mcp-server.js --stdio --data ./data   # stdio transport for Claude Desktop
 ```
 
+The normal Agent Board application starts both listeners in one process: the
+API/UI on port `3456` and HTTP MCP on port `3457`. Both use the same initialized
+store and PostgreSQL connection pool. `mcp-server.js` remains available only for
+standalone MCP and stdio integrations.
+
+| Flag/Env | Default | Description |
+|----------|---------|-------------|
+| `--stdio` | `false` | Use `StdioServerTransport` instead of stateless HTTP |
+| `MCP_TRANSPORT=stdio` | `http` | Set to `stdio` without the flag |
+| `MCP_PORT` | `3457` | HTTP port for Streamable HTTP |
+| `AGENTBOARD_API_KEYS` | _(none)_ | HTTP MCP endpoint requires `X-API-Key` header to match one of the configured `key:agentId` pairs when set |
+| `--data` | `./data` | Data directory for file/SQLite backends |
+
+### Stateless HTTP endpoint
+
+When running without `--stdio`, the server exposes the MCP endpoint at:
+
+```
+POST http://localhost:3457/mcp
+GET  http://localhost:3457/mcp
+```
+
+The transport is created with `sessionIdGenerator: undefined`, so no session state is maintained between requests.
+
 ### Claude Desktop / Claude Code Configuration
+
+For local stdio mode:
 
 ```json
 {
@@ -346,14 +421,17 @@ node dist/mcp-server.js --data ./data      # custom data dir
       "command": "node",
       "args": [
         "/path/to/agent-board/dist/mcp-server.js",
-        "--data", "/path/to/agent-board/data"
+        "--data", "/path/to/agent-board/data",
+        "--stdio"
       ]
     }
   }
 }
 ```
 
-### MCP Tools (12)
+For remote HTTP mode, configure your MCP client to connect to `http://localhost:3457/mcp`.
+
+### MCP Tools (15)
 
 | Tool | Description |
 |------|-------------|
@@ -371,6 +449,9 @@ node dist/mcp-server.js --data ./data      # custom data dir
 | `board_list_comments` | List comments on a task |
 | `board_get_task_thread` | Get task summary + full comment thread |
 | `board_delete_project` | Delete a project and all its tasks |
+| `board_claim_task` | Atomically claim an unclaimed todo task and move it to doing |
+| `board_renew_task_lease` | Renew the lease on a claimed task |
+| `board_release_task` | Release a claimed task back to todo |
 
 All MCP mutations are logged to the audit trail.
 
@@ -382,12 +463,13 @@ agent-board/
 │   ├── index.ts          # Express server, CLI args, static files
 │   ├── routes.ts         # REST API routes, auth middleware, OpenClaw webhooks
 │   ├── services.ts       # Business logic (move with deps/gates/retry/chain)
-│   ├── store.ts          # JSON file storage with async mutex + atomic writes
+│   ├── persistence/      # Pluggable Store implementations (file, SQLite, PostgreSQL)
+│   ├── store.ts          # Async Store facade and backend factory
 │   ├── schemas.ts        # Zod validation schemas
 │   ├── audit.ts          # Append-only JSONL audit log
 │   ├── types.ts          # TypeScript interfaces
 │   ├── utils.ts          # ID generation, timestamp helpers
-│   └── mcp-server.ts     # MCP stdio server (12 tools)
+│   └── mcp-server.ts     # MCP tools and HTTP/stdio transports
 ├── dashboard/
 │   ├── index.html        # Kanban dashboard (drag-and-drop)
 │   ├── client.html       # Read-only client view
@@ -402,7 +484,7 @@ agent-board/
 ### Data Flow
 
 ```
-Agent (REST/MCP) → Auth → Zod Validation → Service Layer → Store (mutex lock)
+Agent (REST/MCP) → Auth → Zod Validation → Service Layer → Store (file / SQLite / PostgreSQL)
                                                 │
                                                 ├── DAG dependency check
                                                 ├── Quality gate enforcement
@@ -414,8 +496,8 @@ Agent (REST/MCP) → Auth → Zod Validation → Service Layer → Store (mutex 
 
 ### Design Decisions
 
-- **Zero external database** — JSON files with atomic writes. Simple to deploy, backup, inspect, and version control.
-- **Per-file async mutex** — Concurrent API calls never corrupt data, without needing PostgreSQL or Redis.
+- **Pluggable persistence** — File (JSON), SQLite, or PostgreSQL backends via `AGENTBOARD_STORE`. File remains zero-config for simple deployments.
+- **Per-file async mutex** — Concurrent API calls never corrupt file data, without needing PostgreSQL or Redis.
 - **MCP-first** — AI agents interact through MCP tools naturally. No SDK, no client library.
 - **OpenClaw-native webhooks** — Agents get woken up instantly when tasks need attention. Works with any webhook consumer.
 - **Security hardened** — Path traversal protection, circular dependency detection, input validation on all routes, audit trail on all mutations.
@@ -461,7 +543,7 @@ CMD ["node", "dist/index.js"]
 npm install              # Install dependencies
 npm run build            # Compile TypeScript
 npm run dev              # TypeScript watch mode
-npm test                 # Run all 92 tests (Vitest)
+npm test                 # Run all 107 tests (Vitest)
 ```
 
 ### Tech Stack
@@ -472,7 +554,7 @@ npm test                 # Run all 92 tests (Vitest)
 - **MCP:** @modelcontextprotocol/sdk
 - **Tests:** Vitest + Supertest (107 tests)
 - **Dashboard:** Vanilla HTML/CSS/JS (no build step)
-- **Storage:** JSON files (no database required)
+- **Storage:** JSON files, SQLite, or PostgreSQL (all selected via `AGENTBOARD_STORE`)
 
 ## Contributing
 
